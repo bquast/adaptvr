@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AdaptVR</title>
+<style>
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, sans-serif; }
+canvas { display: block; touch-action: none; }
+#bar { position: fixed; left: 0; right: 0; bottom: 18px; display: flex; gap: 10px; justify-content: center; }
+#bar button { font: 600 15px system-ui, sans-serif; padding: 12px 22px; border-radius: 10px; border: 1px solid #fff6; background: #000a; color: #fff; cursor: pointer; }
+#bar button:hover { background: #fff2; }
+#hint { position: fixed; top: 10px; left: 12px; color: #fffb; font-size: 13px; text-shadow: 0 1px 2px #000; pointer-events: none; }
+</style>
+<script type="importmap">{ "imports": { "three": "./three.module.js" } }</script>
+</head>
+<body>
+<div id="hint">Type on your keyboard, Enter sends. Click the buttons on the keyboard panel. Drag to look, arrow keys to walk.</div>
+<div id="bar"><button id="vr" hidden>Enter VR</button><button id="ar" hidden>Enter AR</button></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>
