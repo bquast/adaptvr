@@ -8,12 +8,24 @@ A WebXR world that you change with a prompt. The world and the chat panel come f
 - `main.js`: world builder, CSS parser, chat panel, VR keyboard, controllers, LLM call
 - `presets.js`: ready-made worlds (full stylesheets) and the preset buttons
 - `three.module.js`, `three.core.js`: three.js r187, local copy (no CDN)
+- `functions/api/chat.js`: Cloudflare Pages function, passes calls to llm7 with your token (Pages finds functions only in `functions/`)
 
 ## Deploy
 
 Push to a repo on `master`. In repo settings, set GitHub Pages to deploy from the branch (root). WebXR needs https, which Pages gives.
 
 To test on a computer: `python3 -m http.server`, then open `http://localhost:8000`.
+
+## LLM and rate limits (HTTP 429)
+
+The anonymous llm7 tier has a low rate limit. If you get "HTTP 429", get a free token at https://token.llm7.io. Then do one of these:
+
+- **Cloudflare Pages (recommended).** Connect the repo to a Pages project. Build command: none. Output directory: `/`. In Settings > Variables and Secrets, add the secret `LLM7_TOKEN`. The page then sends calls to `/api/chat`, and the token stays on the server.
+- **GitHub Pages.** Open the page one time with `?token=YOUR_TOKEN` at the end of the URL. The token goes into localStorage on that browser only, and the URL is cleaned. The token is not in the repo.
+
+The page uses the proxy automatically on any https host that is not `github.io`, `localhost` or a LAN IP.
+
+On a 429 or 5xx, the page tries again 3 times (after 3, 6 and 10 s, or after the time in `Retry-After`). The last try uses the `fast` model. The title bar shows the retry status.
 
 ## Controls
 

@@ -6,8 +6,19 @@ import * as THREE from 'three';
 import { PRESETS, WORLD_BASE, UI_DEFAULT, CHIPS } from './presets.js';
 
 // ---------- config ----------
-const API = 'https://api.llm7.io/v1/chat/completions';
-const MODEL = 'default';          // llm7: default, fast or pro
+const LLM7 = 'https://api.llm7.io/v1/chat/completions';
+// On Cloudflare Pages the call goes through functions/api/chat.js (it holds the token).
+// On GitHub Pages and localhost the call goes straight to llm7.
+const USE_PROXY = !/(^|\.)github\.io$|^localhost$|^127\.|^192\.168\./.test(location.hostname) && location.protocol === 'https:';
+const API = USE_PROXY ? '/api/chat' : LLM7;
+const MODELS = ['default', 'fast'];   // second one is the fallback after a 429
+const TOKEN = (() => {               // free token from token.llm7.io: open the page once with ?token=XXX
+    try {
+        const t = new URLSearchParams(location.search).get('token');
+        if (t) { localStorage.setItem('adaptvr-token', t); history.replaceState(null, '', location.pathname); }
+        return localStorage.getItem('adaptvr-token') || '';
+    } catch (e) { return ''; }
+})();
 const CHIPS_USE_LLM = false;      // true: preset buttons send their prompt to the LLM
 const STORE = 'adaptvr-css-v1';
 const PX_PER_M = 800;             // panel canvas resolution
@@ -109,6 +120,7 @@ const presetKey = n => str(n, '').toLowerCase().replace(/[\s_]+/g, '-').replace(
 // ---------- state ----------
 let style = loadStyle();
 let showCss = false;
+let status = '';
 let busy = false;
 let buffer = '';
 let shift = false;
@@ -843,8 +855,8 @@ function drawPanel() {
     g.fillText(str(s.title, 'AdaptVR'), 26, BAR_H / 2);
     g.font = Math.round(fs * 0.7) + 'px ' + ff;
     g.globalAlpha = 0.7;
-    const status = busy ? 'thinking…' : 'llm7.io';
-    g.fillText(status, W - 70 - g.measureText(status).width, BAR_H / 2);
+    const st = status || (busy ? 'thinking…' : 'llm7.io');
+    g.fillText(st, W - 70 - g.measureText(st).width, BAR_H / 2);
     for (let i = 0; i < 6; i++) g.fillRect(W - 48 + (i % 2) * 12, BAR_H / 2 - 14 + Math.floor(i / 2) * 12, 5, 5);
     g.globalAlpha = 1;
 
@@ -1100,17 +1112,49 @@ function absorb(css) {
     return known;
 }
 
-async function callLlm() {
-    const hist = messages.filter(m => m.role !== 'sys').slice(-12)
-        .map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
-    const res = await fetch(API, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer unused' },
-        body: JSON.stringify({ model: MODEL, temperature: 0.8, messages: [{ role: 'system', content: systemPrompt() }].concat(hist) })
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function postLlm(model, body) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (!USE_PROXY) headers.Authorization = 'Bearer ' + (TOKEN || 'unused');
+    const res = await fetch(API, { method: 'POST', headers, body: JSON.stringify(Object.assign({ model }, body)) });
+    if (!res.ok) {
+        const e = new Error('HTTP ' + res.status);
+        e.status = res.status;
+        e.wait = num(res.headers.get('Retry-After'), 0, 0, 60);
+        throw e;
+    }
     const j = await res.json();
     return (j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '';
+}
+
+// retry on 429 and 5xx: 3 tries, then 1 try with the fallback model
+async function callLlm() {
+    const hist = messages.filter(m => m.role !== 'sys').slice(-8)
+        .map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
+    const body = { temperature: 0.8, messages: [{ role: 'system', content: systemPrompt() }].concat(hist) };
+    const plan = [[MODELS[0], 0], [MODELS[0], 3], [MODELS[0], 6], [MODELS[1] || MODELS[0], 10]];
+    let last = null;
+    for (let i = 0; i < plan.length; i++) {
+        const [model, delay] = plan[i];
+        const wait = Math.max(delay, last && last.wait || 0);
+        if (i > 0) {
+            status = 'llm7 busy (' + last.message + '), retry ' + i + ' in ' + wait + ' s';
+            drawPanel();
+            await sleep(wait * 1000);
+        }
+        try {
+            const out = await postLlm(model, body);
+            status = '';
+            return out;
+        } catch (e) {
+            last = e;
+            if (e.status && e.status !== 429 && e.status < 500) break;
+        }
+    }
+    status = '';
+    if (last && last.status === 429) throw new Error('HTTP 429, llm7 rate limit. ' + (TOKEN || USE_PROXY ? 'Wait a minute.' : 'Add a free token, see README.'));
+    throw last;
 }
 
 async function send(text, fallbackPreset) {
