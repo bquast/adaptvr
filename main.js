@@ -82,24 +82,40 @@ function noise(x, z) {
 }
 
 // ---------- css ----------
+function normSel(s) {
+    s = s.trim().toLowerCase().replace(/^[^a-z]+|[^a-z0-9-]+$/g, '');
+    return s.replace(/^(buildings|trees|decor)_?(\d)$/, '$1-$2');
+}
+
 function parseCss(text) {
     const out = {};
     const clean = String(text || '').replace(/\/\*[\s\S]*?\*\//g, '');
     const re = /([^{}]+)\{([^}]*)\}/g;
     let m;
     while ((m = re.exec(clean)) !== null) {
-        const sels = m[1].split(',').map(s => s.trim().replace(/^[.#@]/, '').toLowerCase()).filter(Boolean);
+        const head = m[1].split('\n').pop();
+        const sels = head.split(',').map(normSel).filter(Boolean);
         const decl = {};
-        m[2].split(';').forEach(d => {
-            const i = d.indexOf(':');
+        m[2].split(/;|\n/).forEach(d => {
+            const i = d.search(/[:=]/);
             if (i < 0) return;
-            const k = d.slice(0, i).trim().toLowerCase();
-            const v = d.slice(i + 1).trim().replace(/\s*!important$/, '');
+            const k = d.slice(0, i).trim().toLowerCase().replace(/^["']|["']$/g, '');
+            const v = d.slice(i + 1).trim().replace(/\s*!important$/, '').replace(/,$/, '');
             if (k && v) decl[k] = v;
         });
         sels.forEach(s => { out[s] = Object.assign(out[s] || {}, decl); });
     }
     return out;
+}
+
+// { "sky": { "top": "#000" }, ... } -> css text
+function jsonToCss(text) {
+    try {
+        const o = JSON.parse(text);
+        if (!o || typeof o !== 'object') return '';
+        return Object.keys(o).filter(k => o[k] && typeof o[k] === 'object')
+            .map(k => k + ' { ' + Object.keys(o[k]).map(p => p + ': ' + o[k][p] + ';').join(' ') + ' }').join('\n');
+    } catch (e) { return ''; }
 }
 
 function mergeCss(a, b) {
@@ -121,6 +137,7 @@ const presetKey = n => str(n, '').toLowerCase().replace(/[\s_]+/g, '-').replace(
 let style = loadStyle();
 let showCss = false;
 let status = '';
+let lastRaw = '';
 let busy = false;
 let buffer = '';
 let shift = false;
@@ -863,7 +880,7 @@ function drawPanel() {
     const pad = Math.round(fs * 0.6), bp = Math.round(fs * 0.45), lh = Math.round(fs * 1.28);
     g.textBaseline = 'top';
     if (showCss) {
-        const lines = cssText(style).split('\n');
+        const lines = cssText(style).split('\n').concat(lastRaw ? ['', '/* last LLM reply: */'].concat(lastRaw.split('\n').slice(0, 60)) : []);
         const cfs = Math.max(11, Math.round(fs * 0.5)), clh = Math.round(cfs * 1.25);
         const per = Math.max(1, Math.floor((H - BAR_H - 2 * pad) / clh));
         const cols = Math.ceil(lines.length / per), cw = (W - 2 * pad) / cols;
@@ -1092,11 +1109,14 @@ function systemPrompt() {
 function splitReply(text) {
     text = String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     const blocks = [];
-    const say = text.replace(/```[a-z]*\s*([\s\S]*?)```/gi, (m, b) => { blocks.push(b); return ''; }).trim();
-    if (blocks.length) return { say, css: blocks.join('\n') };
-    const parsed = parseCss(text);
-    if (Object.keys(parsed).some(isKnown)) return { say: text.replace(/[^{}\n]*\{[^}]*\}/g, '').trim(), css: text };
-    return { say: text, css: '' };
+    const say = text.replace(/```[a-z]*\s*([\s\S]*?)```/gi, (m, b) => { blocks.push(jsonToCss(b.trim()) || b); return ''; }).trim();
+    const css = blocks.join('\n');
+    if (css && Object.keys(parseCss(css)).some(isKnown)) return { say, css };
+    const j = text.match(/\{[\s\S]*\}/);
+    const fromJson = j ? jsonToCss(j[0]) : '';
+    if (fromJson) return { say: text.replace(j[0], '').trim(), css: fromJson };
+    if (Object.keys(parseCss(text)).some(isKnown)) return { say: text.replace(/[^{}\n]*\{[^}]*\}/g, '').trim(), css: text };
+    return { say: say || text, css: '' };
 }
 
 // merge LLM css into the style; returns changed selectors
@@ -1129,9 +1149,13 @@ async function postLlm(model, body) {
 }
 
 // retry on 429 and 5xx: 3 tries, then 1 try with the fallback model
-async function callLlm() {
+const HINT = '\n\n(Answer in 1 or 2 sentences, then one ```css block with the rules that change the world. Use only the selectors from the system prompt.)';
+
+async function callLlm(extra) {
     const hist = messages.filter(m => m.role !== 'sys').slice(-8)
         .map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', content: m.text }));
+    if (hist.length && hist[hist.length - 1].role === 'user') hist[hist.length - 1].content += HINT;
+    (extra || []).forEach(m => hist.push(m));
     const body = { temperature: 0.8, messages: [{ role: 'system', content: systemPrompt() }].concat(hist) };
     const plan = [[MODELS[0], 0], [MODELS[0], 3], [MODELS[0], 6], [MODELS[1] || MODELS[0], 10]];
     let last = null;
@@ -1164,9 +1188,21 @@ async function send(text, fallbackPreset) {
     busy = true;
     drawPanel();
     try {
-        const { say, css } = splitReply(await callLlm());
-        const changed = css ? absorb(css) : [];
+        const raw = await callLlm();
+        lastRaw = raw;
+        let { say, css } = splitReply(raw);
+        let changed = css ? absorb(css) : [];
+        if (!changed.length && !/\?\s*$/.test(text)) {
+            status = 'asking for css…';
+            drawPanel();
+            const raw2 = await callLlm([{ role: 'assistant', content: raw }, { role: 'user', content: 'Now give only the ```css block for that world. Use only the selectors and properties from the system prompt.' }]);
+            lastRaw = raw + '\n----\n' + raw2;
+            css = splitReply(raw2).css;
+            changed = css ? absorb(css) : [];
+            status = '';
+        }
         messages.push({ role: 'bot', text: say || (changed.length ? 'Done.' : '(no answer)') });
+        if (!changed.length && !/\?\s*$/.test(text)) messages.push({ role: 'sys', text: 'No usable CSS in the reply. Tap css to see the raw reply.' });
         if (changed.length) {
             saveStyle();
             buildWorld(false);
